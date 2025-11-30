@@ -100,8 +100,14 @@ const callOpenAI = async (selectedText, prompt, apiKey) => {
 
 export default function AiLatexEditor() {
   const [content, setContent] = useState(`\\documentclass{article}
+\\usepackage{fontspec}
 \\usepackage{amsmath}
-\\title{My Research Paper}
+
+% XeLaTeX font settings are hidden in Web Preview 
+% but work in PDF Preview
+\\setmainfont{Times New Roman}
+
+\\title{My XeLaTeX Paper}
 \\author{Author Name}
 \\date{\\today}
 
@@ -115,14 +121,14 @@ Try selecting this equation:
 
 $$f(x) = \\int_{-\\infty}^\\infty \\hat f(\\xi)\\,e^{2\\pi i \\xi x} \\,d\\xi$$
 
+\\section{Multilingual Support}
+Because the Web Preview ignores the specific font commands, 
+it can easily display Unicode characters natively:
+你好 (Hello), こんにちは (Hello), γεια σας (Hello).
+
 \\section{Derivation}
 Select this text and ask the AI to "explain this".
 We can verify the results in the PDF preview tab.
-
-\\begin{itemize}
-  \\item First point
-  \\item Second point
-\\end{itemize}
 
 \\end{document}`);
 
@@ -138,10 +144,16 @@ We can verify the results in the PDF preview tab.
   const [prevContent, setPrevContent] = useState(null); // State for undoing the last AI action
   const [previewMode, setPreviewMode] = useState('web'); // 'web' or 'pdf'
   const [pdfUrl, setPdfUrl] = useState('');
+  const [compiler, setCompiler] = useState('pdflatex'); // 'pdflatex' or 'xelatex'
   
   const textareaRef = useRef(null);
+  const previewScrollRef = useRef(null); // Ref for the scrolling container in web mode
+  const previewRef = useRef(null); // Ref for the content div
   const katexLoaded = useKatex();
-  const previewRef = useRef(null);
+  
+  // Scrolling Sync Refs
+  const isScrolling = useRef(null); // 'editor' | 'preview' | null
+  const scrollTimeout = useRef(null);
 
   // --- RENDERING EFFECTS ---
 
@@ -192,8 +204,6 @@ We can verify the results in the PDF preview tab.
           }
 
           // 2. Wrap the specific range in \colorbox{yellow}{...}
-          // We have to be careful not to break LaTeX syntax inside the highlight (e.g. unmatched braces)
-          // For simplicity in this demo, we wrap the raw text.
           const { start, end } = highlightRange;
           const textToHighlight = content.slice(start, end);
           
@@ -206,27 +216,37 @@ We can verify the results in the PDF preview tab.
             pdfSource.slice(end);
         }
 
-        // Use latexonline.cc API
-        // NOTE: This uses GET requests which have URL length limits (~2k chars). 
-        // For production apps, you would POST to a backend.
+        // Use latexonline.cc API with compiler option
         const encoded = encodeURIComponent(pdfSource);
-        return `https://latexonline.cc/compile?text=${encoded}&force=true`;
+        return `https://latexonline.cc/compile?text=${encoded}&force=true&command=${compiler}`;
       };
 
       setPdfUrl(generatePdfUrl());
     }
-  }, [content, highlightRange, previewMode]);
+  }, [content, highlightRange, previewMode, compiler]);
 
-  // Improved Web Formatter
+  // Improved Web Formatter with XeLaTeX Compatibility cleaning
   const formatContentForPreview = (tex) => {
     let html = tex;
     
-    // Basic structural replacements to make it look like a doc
+    // 1. Strip Comments
+    html = html.replace(/(^|[^\\])%.*$/gm, '');
+
+    // 2. Strip XeLaTeX/Preamble specifics that break HTML view
+    // We remove these from the visual preview so the text content remains visible
     html = html
       .replace(/\\documentclass\{[^}]+\}/g, '')
-      .replace(/\\usepackage\{[^}]+\}/g, '')
+      .replace(/\\usepackage(\[[^\]]*\])?\{[^}]+\}/g, '')
+      .replace(/\\setmainfont(\[[^\]]*\])?\{[^}]+\}/g, '')
+      .replace(/\\setsansfont(\[[^\]]*\])?\{[^}]+\}/g, '')
+      .replace(/\\setmonofont(\[[^\]]*\])?\{[^}]+\}/g, '')
+      .replace(/\\newfontfamily\\[a-zA-Z]+(\[[^\]]*\])?\{[^}]+\}/g, '')
+      .replace(/\\xeCJKsetup\{[^}]+\}/g, '')
       .replace(/\\begin\{document\}/g, '')
-      .replace(/\\end\{document\}/g, '')
+      .replace(/\\end\{document\}/g, '');
+
+    // 3. Structural Replacements
+    html = html
       .replace(/\\title\{([^}]+)\}/g, '<h1 class="text-3xl font-bold text-center mb-4">$1</h1>')
       .replace(/\\author\{([^}]+)\}/g, '<div class="text-center text-slate-600 mb-2">$1</div>')
       .replace(/\\date\{([^}]+)\}/g, '<div class="text-center text-slate-500 mb-8">$1</div>')
@@ -234,19 +254,20 @@ We can verify the results in the PDF preview tab.
       .replace(/\\section\{([^}]+)\}/g, '<h2 class="text-xl font-bold mt-6 mb-3 border-b pb-1">$1</h2>')
       .replace(/\\subsection\{([^}]+)\}/g, '<h3 class="text-lg font-semibold mt-4 mb-2">$1</h3>')
       
-      // Formatting
+      // 4. Formatting
       .replace(/\\textbf\{([^}]+)\}/g, '<b>$1</b>')
       .replace(/\\textit\{([^}]+)\}/g, '<i>$1</i>')
       .replace(/\\underline\{([^}]+)\}/g, '<u>$1</u>')
+      .replace(/\\emph\{([^}]+)\}/g, '<em>$1</em>')
       
-      // Lists (Simple Regex approach - nested lists might fail, but good for demo)
+      // 5. Lists
       .replace(/\\begin\{itemize\}/g, '<ul class="list-disc pl-5 space-y-1 my-2">')
       .replace(/\\end\{itemize\}/g, '</ul>')
       .replace(/\\begin\{enumerate\}/g, '<ol class="list-decimal pl-5 space-y-1 my-2">')
       .replace(/\\end\{enumerate\}/g, '</ol>')
       .replace(/\\item\s+(.+?)(\n|$)/g, '<li>$1</li>')
       
-      // Newlines to breaks (careful not to break HTML tags)
+      // 6. Basic cleanup
       .replace(/\n\n/g, '<br/><br/>');
 
     return html;
@@ -348,6 +369,36 @@ We can verify the results in the PDF preview tab.
     }
   };
 
+  // --- SYNC SCROLLING LOGIC ---
+  const handleScroll = (source) => {
+    // If scrolling is currently locked by the *other* side, ignore this event
+    if (isScrolling.current && isScrolling.current !== source) return;
+
+    isScrolling.current = source;
+
+    // Elements
+    const editorEl = textareaRef.current;
+    const previewEl = previewScrollRef.current;
+
+    if (editorEl && previewEl) {
+      if (source === 'editor') {
+        // Sync Editor -> Preview
+        const percentage = editorEl.scrollTop / (editorEl.scrollHeight - editorEl.clientHeight);
+        previewEl.scrollTop = percentage * (previewEl.scrollHeight - previewEl.clientHeight);
+      } else {
+        // Sync Preview -> Editor
+        const percentage = previewEl.scrollTop / (previewEl.scrollHeight - previewEl.clientHeight);
+        editorEl.scrollTop = percentage * (editorEl.scrollHeight - editorEl.clientHeight);
+      }
+    }
+
+    // Release lock after a short delay
+    if (scrollTimeout.current) clearTimeout(scrollTimeout.current);
+    scrollTimeout.current = setTimeout(() => {
+      isScrolling.current = null;
+    }, 50);
+  };
+
   return (
     <div className="flex flex-col h-screen bg-slate-50 font-sans text-slate-900">
       {/* Header */}
@@ -429,6 +480,7 @@ We can verify the results in the PDF preview tab.
             onChange={handleEditorChange}
             onSelect={handleTextSelect}
             onMouseUp={handleMouseUp}
+            onScroll={() => handleScroll('editor')}
             placeholder="Type your LaTeX here..."
             spellCheck="false"
           />
@@ -453,7 +505,19 @@ We can verify the results in the PDF preview tab.
         {/* Preview Pane (Right) */}
         <div className="w-1/2 flex flex-col bg-slate-100">
            <div className="bg-white border-b border-slate-200 px-4 py-2 flex justify-between items-center h-10 shrink-0">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Preview</span>
+            <div className="flex items-center gap-3">
+              <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider">Preview</span>
+              {previewMode === 'pdf' && (
+                <select 
+                  value={compiler}
+                  onChange={(e) => setCompiler(e.target.value)}
+                  className="text-xs border border-slate-200 rounded px-2 py-0.5 bg-slate-50 text-slate-600 focus:outline-none focus:border-blue-400"
+                >
+                  <option value="pdflatex">pdfLaTeX (Standard)</option>
+                  <option value="xelatex">XeLaTeX (Modern)</option>
+                </select>
+              )}
+            </div>
             
             <div className="flex bg-slate-100 p-0.5 rounded-lg">
               <button 
@@ -477,7 +541,11 @@ We can verify the results in the PDF preview tab.
             
             {/* WEB PREVIEW MODE */}
             {previewMode === 'web' && (
-              <div className="h-full overflow-y-auto p-8">
+              <div 
+                ref={previewScrollRef}
+                className="h-full overflow-y-auto p-8"
+                onScroll={() => handleScroll('preview')}
+              >
                 <div 
                   ref={previewRef}
                   className="prose prose-slate max-w-none bg-white p-12 shadow-md border border-slate-200 min-h-[800px] mx-auto w-[210mm]" // A4 Approx
